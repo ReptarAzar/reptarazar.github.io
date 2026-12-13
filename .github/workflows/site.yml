@@ -1,0 +1,72 @@
+# Publishes 7.0 to chris-azar.com after each push to master that changes it, so that what is on
+# master is what is online. readme.md explains the key.
+name: site
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "7.0/**"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One at a time, and never stopped halfway through an upload.
+concurrency:
+  group: site
+  cancel-in-progress: false
+
+env:
+  # For a new version of the site, change this and the path above.
+  SITE: "7.0"
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # The rest of the repository is hundreds of megabytes of older sites.
+          sparse-checkout: "7.0"
+      - name: Choose the files
+        run: |
+          set -euo pipefail
+          # Design files and build settings are not part of the site.
+          mkdir "$RUNNER_TEMP/site"
+          tar -C "$SITE" -cf - --exclude=source-files --exclude=.gitkeep --exclude=.DS_Store \
+            --exclude=package.json --exclude='webpack.*.js' . | tar -xf - -C "$RUNNER_TEMP/site"
+      - name: Upload
+        env:
+          SITE_DEPLOY_KEY: ${{ secrets.SITE_DEPLOY_KEY }}
+          HOST_KEY: "[server147.web-hosting.com]:21098 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHfNljsyWmTmgMfj6NFAPzwTyQdgnRzIE1RBcnbMLvoF"
+        run: |
+          set -euo pipefail
+          if [ -z "$SITE_DEPLOY_KEY" ]; then
+            echo "::error::The SITE_DEPLOY_KEY secret is missing. See readme.md."
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$SITE_DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          cd "$RUNNER_TEMP/site"
+          # The host runs one fixed command for this key: unpack what arrives into the site's folder.
+          tar -czf - -- * | ssh -T -p 21098 -i "$RUNNER_TEMP/key" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+            chriialp@server147.web-hosting.com
+          rm "$RUNNER_TEMP/key"
+      - name: Check that the live site matches
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/site"
+          find . -type f | while read -r file; do
+            page="${file#./}"
+            url="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$page")"
+            curl -fsS --retry 3 "https://chris-azar.com/$url?v=$GITHUB_SHA" | cmp - "$file"
+            echo "$page matches"
+          done
